@@ -200,7 +200,7 @@ fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Str
         .by_ref()
         .take(max_bytes as u64 + 1)
         .read_until(b'\n', &mut raw)
-        .map_err(RequestError::Io)?;
+        .map_err(|_| RequestError::Io)?;
     if raw.len() > max_bytes {
         return Err(RequestError::LineTooLong);
     }
@@ -209,7 +209,7 @@ fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Str
 
 #[derive(Debug)]
 enum RequestError {
-    Io(std::io::Error),
+    Io,
     LineTooLong,
     TooManyHeaders,
     BodyTooLarge,
@@ -291,7 +291,7 @@ fn handle_connection(
             "413 Payload Too Large",
             r#"{"error":"Request body too large"}"#,
         ),
-        Err(RequestError::Io(_)) => {
+        Err(RequestError::Io) => {
             // タイムアウト・切断: 応答できる状態とは限らないため、408 を試みて閉じる
             write_response(
                 &mut writer,
@@ -464,7 +464,7 @@ mod tests {
             let _ = peer.write_all(&request[i..=i]);
             std::thread::sleep(TEST_DRIBBLE_INTERVAL);
             let mut probe = [0u8; 1];
-            if matches!(peer.read(&mut probe), Ok(_)) {
+            if peer.read(&mut probe).is_ok() {
                 closed_after = Some(started.elapsed());
                 break;
             }
