@@ -1,9 +1,21 @@
 use crate::memory::store::MemoryStore;
 use crate::observability::logger::{LogLevel, log_event};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
+/// ログ用にAPIキーを伏せ字化する（末尾 MASK_VISIBLE_TAIL_CHARS 文字のみ残す）
+fn mask_api_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= MASK_VISIBLE_TAIL_CHARS * 2 {
+        return "****".to_string();
+    }
+    let tail: String = chars[chars.len() - MASK_VISIBLE_TAIL_CHARS..]
+        .iter()
+        .collect();
+    format!("****{tail}")
+}
+
 /// Bearerトークンの定数時間比較（タイミング攻撃対策）。長さ違いは即不一致だが、鍵長は秘匿対象外
 fn is_valid_token(candidate: &str, expected: &str) -> bool {
     candidate.as_bytes().ct_eq(expected.as_bytes()).into()
@@ -128,6 +140,8 @@ pub fn handle_api_request(
     }
 }
 
+/// ログに残すAPIキー末尾の文字数（識別用）
+const MASK_VISIBLE_TAIL_CHARS: usize = 4;
 /// 接続全体（読み書き合計）の制限時間。スローロリスで単一スレッドが占有されるのを防ぐ
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 /// リクエスト行の最大バイト数（改行含む）
@@ -323,12 +337,24 @@ pub fn start_api_server(store: &MemoryStore, port: u16, api_key: Option<&str>) {
         &format!("API: http://127.0.0.1:{port}"),
     );
     if generated.is_some() {
+        // ログは共有・永続化されうるため伏せ字のみ。平文は対話端末にだけ表示する
         log_event(
             LogLevel::Info,
             "server",
-            &format!("Auto-generated API key: {effective_key}"),
+            &format!(
+                "API key を自動生成しました ({})",
+                mask_api_key(effective_key)
+            ),
         );
-        println!("Auto-generated API key: {effective_key}");
+        if std::io::stdout().is_terminal() {
+            println!("Auto-generated API key: {effective_key}");
+        } else {
+            log_event(
+                LogLevel::Warn,
+                "server",
+                "標準出力が端末ではないためAPI keyは表示しません。BONSAI_API_KEY か --api-token で固定の鍵を指定してください",
+            );
+        }
     }
 
     serve_connections(
@@ -525,5 +551,15 @@ mod tests {
         assert!(!is_valid_token("test-key-extra", "test-key"));
         assert!(!is_valid_token("", "test-key"));
         assert!(!is_valid_token("test-kez", "test-key"));
+    }
+
+    #[test]
+    fn test_mask_api_key_never_contains_full_key() {
+        let key = "123e4567-e89b-12d3-a456-426614174000";
+        let masked = mask_api_key(key);
+        assert!(!masked.contains(key));
+        assert!(!masked.contains("123e4567"));
+        assert!(masked.ends_with("4000"));
+        assert_eq!(mask_api_key("abc"), "****");
     }
 }
