@@ -322,7 +322,11 @@ fn handle_connection(
     }
 }
 
-pub fn start_api_server(store: &MemoryStore, port: u16, api_key: Option<&str>) {
+pub fn start_api_server(
+    store: &MemoryStore,
+    port: u16,
+    api_key: Option<&str>,
+) -> anyhow::Result<()> {
     let generated = if api_key.is_none() {
         Some(uuid::Uuid::new_v4().to_string())
     } else {
@@ -330,7 +334,11 @@ pub fn start_api_server(store: &MemoryStore, port: u16, api_key: Option<&str>) {
     };
     let effective_key = api_key.unwrap_or_else(|| generated.as_deref().unwrap());
 
-    let listener = TcpListener::bind(format!("127.0.0.1:{port}")).expect("API起動失敗");
+    let listener = TcpListener::bind(format!("127.0.0.1:{port}")).map_err(|e| {
+        anyhow::anyhow!(
+            "APIサーバーを起動できませんでした(127.0.0.1:{port}: {e})。ポートが使用中の可能性があります。別のポートを --api-port で指定して再実行してください"
+        )
+    })?;
     log_event(
         LogLevel::Info,
         "server",
@@ -364,6 +372,7 @@ pub fn start_api_server(store: &MemoryStore, port: u16, api_key: Option<&str>) {
         &ServerLimits::default(),
         None,
     );
+    Ok(())
 }
 
 /// 接続を逐次処理する。max_connections が Some なら、その件数処理後に戻る（テスト用）
@@ -561,5 +570,16 @@ mod tests {
         assert!(!masked.contains("123e4567"));
         assert!(masked.ends_with("4000"));
         assert_eq!(mask_api_key("abc"), "****");
+    }
+
+    #[test]
+    fn test_start_api_server_reports_port_in_use_without_panic() {
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let store = MemoryStore::in_memory().unwrap();
+        let err = start_api_server(&store, port, Some("k")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&port.to_string()), "{msg}");
+        assert!(msg.contains("別のポート"), "{msg}");
     }
 }
