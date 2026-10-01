@@ -263,6 +263,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlite-vec",
+ "subtle",
  "tempfile",
  "toml",
  "tree-sitter",

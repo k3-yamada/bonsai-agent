@@ -3,6 +3,12 @@ use crate::observability::logger::{LogLevel, log_event};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+/// Bearerトークンの定数時間比較（タイミング攻撃対策）。長さ違いは即不一致だが、鍵長は秘匿対象外
+fn is_valid_token(candidate: &str, expected: &str) -> bool {
+    candidate.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
 /// APIリクエストを処理し、(HTTPステータス, JSONレスポンスボディ) を返す
 pub fn handle_api_request(
     path: &str,
@@ -16,7 +22,7 @@ pub fn handle_api_request(
 
     let is_authorized = auth_header
         .and_then(|h| h.strip_prefix("Bearer "))
-        .map(|token| token.trim() == effective_key)
+        .map(|token| is_valid_token(token.trim(), effective_key))
         .unwrap_or(false);
 
     if !is_authorized {
@@ -510,5 +516,14 @@ mod tests {
         let _ = peer.write_all(req.as_bytes());
         let resp = read_response(&mut peer);
         assert!(resp.contains("413"), "{resp:?}");
+    }
+
+    #[test]
+    fn test_is_valid_token_matches_only_exact_key() {
+        assert!(is_valid_token("test-key", "test-key"));
+        assert!(!is_valid_token("test-ke", "test-key"));
+        assert!(!is_valid_token("test-key-extra", "test-key"));
+        assert!(!is_valid_token("", "test-key"));
+        assert!(!is_valid_token("test-kez", "test-key"));
     }
 }
