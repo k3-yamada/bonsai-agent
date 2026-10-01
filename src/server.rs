@@ -1,7 +1,8 @@
 use crate::memory::store::MemoryStore;
 use crate::observability::logger::{LogLevel, log_event};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
 /// APIリクエストを処理し、(HTTPステータス, JSONレスポンスボディ) を返す
 pub fn handle_api_request(
     path: &str,
@@ -121,6 +122,186 @@ pub fn handle_api_request(
     }
 }
 
+/// 接続全体（読み書き合計）の制限時間。スローロリスで単一スレッドが占有されるのを防ぐ
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
+/// リクエスト行の最大バイト数（改行含む）
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+/// ヘッダ1行の最大バイト数（改行含む）
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// ヘッダ行数の上限
+const MAX_HEADER_COUNT: usize = 100;
+/// 受け付けるボディ（Content-Length）の上限。本APIはボディを使わないため小さく保つ
+const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// 接続ごとの制限値（スローロリスDoS対策）
+#[derive(Debug, Clone, Copy)]
+pub struct ServerLimits {
+    pub connection_deadline: Duration,
+    pub max_request_line_bytes: usize,
+    pub max_header_line_bytes: usize,
+    pub max_header_count: usize,
+    pub max_body_bytes: usize,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            connection_deadline: CONNECTION_DEADLINE,
+            max_request_line_bytes: MAX_REQUEST_LINE_BYTES,
+            max_header_line_bytes: MAX_HEADER_LINE_BYTES,
+            max_header_count: MAX_HEADER_COUNT,
+            max_body_bytes: MAX_BODY_BYTES,
+        }
+    }
+}
+
+/// 全体deadlineを超えないよう、syscallごとに残り時間でタイムアウトを再設定するストリーム
+struct DeadlineStream<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream<'_> {
+    /// 残り時間。0 の Duration は set_*_timeout が Err にするため、先にここで判定する
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "接続の制限時間を超過しました",
+            ));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        (&*self.stream).read(buf)
+    }
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        (&*self.stream).write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 1行を上限付きで読む。EOF のみなら空文字列を返す
+fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<String, RequestError> {
+    let mut raw = Vec::new();
+    // 上限+1バイトまで読み、改行が無ければ超過と判定する
+    reader
+        .by_ref()
+        .take(max_bytes as u64 + 1)
+        .read_until(b'\n', &mut raw)
+        .map_err(RequestError::Io)?;
+    if raw.len() > max_bytes {
+        return Err(RequestError::LineTooLong);
+    }
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+#[derive(Debug)]
+enum RequestError {
+    Io(std::io::Error),
+    LineTooLong,
+    TooManyHeaders,
+    BodyTooLarge,
+}
+
+struct ParsedRequest {
+    path: String,
+    auth_header: Option<String>,
+}
+
+fn parse_request<R: BufRead>(
+    reader: &mut R,
+    limits: &ServerLimits,
+) -> Result<ParsedRequest, RequestError> {
+    let req = read_line_limited(reader, limits.max_request_line_bytes)?;
+    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let mut auth_header: Option<String> = None;
+    let mut header_count = 0usize;
+    loop {
+        let h = read_line_limited(reader, limits.max_header_line_bytes)?;
+        if h.trim().is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > limits.max_header_count {
+            return Err(RequestError::TooManyHeaders);
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            let name = k.trim();
+            if name.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_string());
+            } else if name.eq_ignore_ascii_case("content-length")
+                && v.trim()
+                    .parse::<usize>()
+                    .is_ok_and(|n| n > limits.max_body_bytes)
+            {
+                return Err(RequestError::BodyTooLarge);
+            }
+        }
+    }
+    Ok(ParsedRequest { path, auth_header })
+}
+
+fn write_response(writer: &mut impl Write, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = writer.write_all(resp.as_bytes());
+}
+
+fn handle_connection(
+    stream: &TcpStream,
+    store: &MemoryStore,
+    effective_key: &str,
+    limits: &ServerLimits,
+) {
+    let deadline = Instant::now() + limits.connection_deadline;
+    let mut reader = BufReader::new(DeadlineStream { stream, deadline });
+    let mut writer = DeadlineStream { stream, deadline };
+    match parse_request(&mut reader, limits) {
+        Ok(req) => {
+            let (st, body) =
+                handle_api_request(&req.path, req.auth_header.as_deref(), effective_key, store);
+            write_response(&mut writer, st, &body);
+        }
+        Err(RequestError::LineTooLong) => write_response(
+            &mut writer,
+            "414 URI Too Long",
+            r#"{"error":"Request line or header too long"}"#,
+        ),
+        Err(RequestError::TooManyHeaders) => write_response(
+            &mut writer,
+            "431 Request Header Fields Too Large",
+            r#"{"error":"Too many headers"}"#,
+        ),
+        Err(RequestError::BodyTooLarge) => write_response(
+            &mut writer,
+            "413 Payload Too Large",
+            r#"{"error":"Request body too large"}"#,
+        ),
+        Err(RequestError::Io(_)) => {
+            // タイムアウト・切断: 応答できる状態とは限らないため、408 を試みて閉じる
+            write_response(
+                &mut writer,
+                "408 Request Timeout",
+                r#"{"error":"Request timeout"}"#,
+            );
+        }
+    }
+}
+
 pub fn start_api_server(store: &MemoryStore, port: u16, api_key: Option<&str>) {
     let generated = if api_key.is_none() {
         Some(uuid::Uuid::new_v4().to_string())
@@ -144,32 +325,28 @@ pub fn start_api_server(store: &MemoryStore, port: u16, api_key: Option<&str>) {
         println!("Auto-generated API key: {effective_key}");
     }
 
-    for stream in listener.incoming().flatten() {
-        let mut reader = BufReader::new(&stream);
-        let mut req = String::new();
-        if reader.read_line(&mut req).is_err() {
-            continue;
+    serve_connections(
+        &listener,
+        store,
+        effective_key,
+        &ServerLimits::default(),
+        None,
+    );
+}
+
+/// 接続を逐次処理する。max_connections が Some なら、その件数処理後に戻る（テスト用）
+pub fn serve_connections(
+    listener: &TcpListener,
+    store: &MemoryStore,
+    effective_key: &str,
+    limits: &ServerLimits,
+    max_connections: Option<usize>,
+) {
+    for (served, stream) in listener.incoming().flatten().enumerate() {
+        handle_connection(&stream, store, effective_key, limits);
+        if max_connections.is_some_and(|max| served + 1 >= max) {
+            break;
         }
-        let path = req.split_whitespace().nth(1).unwrap_or("/");
-        let mut auth_header: Option<String> = None;
-        loop {
-            let mut h = String::new();
-            if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
-                break;
-            }
-            if let Some((k, v)) = h.split_once(':')
-                && k.trim().eq_ignore_ascii_case("authorization")
-            {
-                auth_header = Some(v.trim().to_string());
-            }
-        }
-        let (st, body) = handle_api_request(path, auth_header.as_deref(), effective_key, store);
-        let resp = format!(
-            "HTTP/1.1 {st}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let mut w = stream;
-        let _ = w.write_all(resp.as_bytes());
     }
 }
 
@@ -222,5 +399,116 @@ mod tests {
             handle_api_request("/api/unknown", Some("Bearer test-key"), "test-key", &store);
         assert_eq!(st, "404 Not Found");
         assert!(body.contains("endpoints"));
+    }
+
+    // ---- スローロリス対策（接続制限）のテスト ----
+    const TEST_DEADLINE: Duration = Duration::from_millis(300);
+    const TEST_CLIENT_PATIENCE: Duration = Duration::from_secs(3);
+    const TEST_OVERSIZED_LINE_BYTES: usize = 64 * 1024;
+    const TEST_DRIBBLE_INTERVAL: Duration = Duration::from_millis(50);
+    const TEST_DRIBBLE_MAX_ROUNDS: usize = 60;
+
+    /// 別スレッドでサーバーを起動し、接続先アドレスを返す
+    fn spawn_test_server(max_connections: usize) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let store = MemoryStore::in_memory().unwrap();
+            let limits = ServerLimits {
+                connection_deadline: TEST_DEADLINE,
+                ..ServerLimits::default()
+            };
+            serve_connections(
+                &listener,
+                &store,
+                "test-key",
+                &limits,
+                Some(max_connections),
+            );
+        });
+        addr
+    }
+
+    fn read_response(stream: &mut TcpStream) -> String {
+        stream.set_read_timeout(Some(TEST_CLIENT_PATIENCE)).unwrap();
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    #[test]
+    fn test_silent_peer_does_not_block_other_clients() {
+        let addr = spawn_test_server(2);
+        let _silent = TcpStream::connect(addr).unwrap();
+        let mut healthy = TcpStream::connect(addr).unwrap();
+        healthy
+            .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let resp = read_response(&mut healthy);
+        assert!(
+            resp.contains("200 OK"),
+            "別クライアントが処理されること: {resp:?}"
+        );
+    }
+
+    #[test]
+    fn test_slow_dribbling_peer_is_cut_by_overall_deadline() {
+        let addr = spawn_test_server(1);
+        let mut peer = TcpStream::connect(addr).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let started = Instant::now();
+        let request = b"GET /health HTTP/1.1\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut closed_after = None;
+        for i in 0..TEST_DRIBBLE_MAX_ROUNDS {
+            let _ = peer.write_all(&request[i..=i]);
+            std::thread::sleep(TEST_DRIBBLE_INTERVAL);
+            let mut probe = [0u8; 1];
+            if matches!(peer.read(&mut probe), Ok(_)) {
+                closed_after = Some(started.elapsed());
+                break;
+            }
+        }
+        let elapsed = closed_after.expect("全体deadlineで切断されること");
+        assert!(elapsed < TEST_DEADLINE * 3, "切断が遅すぎる: {elapsed:?}");
+    }
+
+    #[test]
+    fn test_oversized_request_line_without_newline_is_rejected() {
+        let addr = spawn_test_server(1);
+        let mut peer = TcpStream::connect(addr).unwrap();
+        let _ = peer.write_all(&vec![b'A'; TEST_OVERSIZED_LINE_BYTES]);
+        let resp = read_response(&mut peer);
+        assert!(
+            resp.contains("414"),
+            "上限超過は414で拒否されること: {resp:?}"
+        );
+    }
+
+    #[test]
+    fn test_too_many_headers_is_rejected() {
+        let addr = spawn_test_server(1);
+        let mut peer = TcpStream::connect(addr).unwrap();
+        let mut req = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..=MAX_HEADER_COUNT {
+            req.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        req.push_str("\r\n");
+        let _ = peer.write_all(req.as_bytes());
+        let resp = read_response(&mut peer);
+        assert!(resp.contains("431"), "{resp:?}");
+    }
+
+    #[test]
+    fn test_oversized_content_length_is_rejected() {
+        let addr = spawn_test_server(1);
+        let mut peer = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /api/memories HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        let _ = peer.write_all(req.as_bytes());
+        let resp = read_response(&mut peer);
+        assert!(resp.contains("413"), "{resp:?}");
     }
 }
