@@ -21,14 +21,31 @@ fn is_valid_token(candidate: &str, expected: &str) -> bool {
     candidate.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
-/// APIリクエストを処理し、(HTTPステータス, JSONレスポンスボディ) を返す
+/// GETとしてAPIリクエストを処理し、(HTTPステータス, JSONレスポンスボディ) を返す
 pub fn handle_api_request(
     path: &str,
     auth_header: Option<&str>,
     effective_key: &str,
     store: &MemoryStore,
 ) -> (&'static str, String) {
+    handle_api_request_for_method("GET", path, auth_header, effective_key, store)
+}
+
+/// メソッド検証付きでAPIリクエストを処理する。/health は無認証だが GET のみ許可する
+pub fn handle_api_request_for_method(
+    method: &str,
+    path: &str,
+    auth_header: Option<&str>,
+    effective_key: &str,
+    store: &MemoryStore,
+) -> (&'static str, String) {
     if path == "/health" {
+        if !method.eq_ignore_ascii_case("GET") {
+            return (
+                "405 Method Not Allowed",
+                r#"{"error":"Method not allowed: use GET"}"#.to_string(),
+            );
+        }
         return ("200 OK", r#"{"status":"ok"}"#.to_string());
     }
 
@@ -236,6 +253,7 @@ enum RequestError {
 }
 
 struct ParsedRequest {
+    method: String,
     path: String,
     auth_header: Option<String>,
 }
@@ -245,7 +263,9 @@ fn parse_request<R: BufRead>(
     limits: &ServerLimits,
 ) -> Result<ParsedRequest, RequestError> {
     let req = read_line_limited(reader, limits.max_request_line_bytes)?;
-    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let mut parts = req.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
     let mut auth_header: Option<String> = None;
     let mut header_count = 0usize;
     loop {
@@ -270,7 +290,11 @@ fn parse_request<R: BufRead>(
             }
         }
     }
-    Ok(ParsedRequest { path, auth_header })
+    Ok(ParsedRequest {
+        method,
+        path,
+        auth_header,
+    })
 }
 
 fn write_response(writer: &mut impl Write, status: &str, body: &str) {
@@ -292,8 +316,13 @@ fn handle_connection(
     let mut writer = DeadlineStream { stream, deadline };
     match parse_request(&mut reader, limits) {
         Ok(req) => {
-            let (st, body) =
-                handle_api_request(&req.path, req.auth_header.as_deref(), effective_key, store);
+            let (st, body) = handle_api_request_for_method(
+                &req.method,
+                &req.path,
+                req.auth_header.as_deref(),
+                effective_key,
+                store,
+            );
             write_response(&mut writer, st, &body);
         }
         Err(RequestError::LineTooLong) => write_response(
@@ -581,5 +610,16 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains(&port.to_string()), "{msg}");
         assert!(msg.contains("別のポート"), "{msg}");
+    }
+
+    #[test]
+    fn test_health_rejects_non_get_methods() {
+        let store = MemoryStore::in_memory().unwrap();
+        for method in ["POST", "PUT", "DELETE", "PATCH"] {
+            let (st, _) = handle_api_request_for_method(method, "/health", None, "k", &store);
+            assert_eq!(st, "405 Method Not Allowed", "{method}");
+        }
+        let (st, _) = handle_api_request_for_method("GET", "/health", None, "k", &store);
+        assert_eq!(st, "200 OK");
     }
 }
