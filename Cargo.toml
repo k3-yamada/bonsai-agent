@@ -34,6 +34,7 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 toml = "0.8"
 libc = "0.2"
+subtle = "2"
 tree-sitter = { version = "0.26", optional = true }
 tree-sitter-rust = { version = "0.24", optional = true }
 tree-sitter-python = { version = "0.25", optional = true }

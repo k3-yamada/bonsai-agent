@@ -237,8 +237,7 @@ fn main() -> Result<()> {
             "REST API サーバーを起動します (ポート: {})...",
             cli.api_port
         );
-        bonsai_agent::server::start_api_server(&store, cli.api_port, api_token);
-        return Ok(());
+        return bonsai_agent::server::start_api_server(&store, cli.api_port, api_token);
     }
     if cli.mcp_server {
         bonsai_agent::mcp_server::run_mcp_server_with_guard(&store, &ctx.path_guard);
